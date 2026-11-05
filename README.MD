@@ -695,6 +695,7 @@ The `search` and `ask` packages test the orchestrator clients and HTTP handlers 
 - Search does not filter by `embedding_model`; changing the embedding model requires reindexing.
 - RAG answers are not streamed; the response is returned after the LLM finishes.
 - RAG uses top-k vector search only; there is no reranking or query expansion.
+- RAG does not apply a relevance threshold yet: any non-empty top-k result is sent to the LLM. A configurable threshold is planned.
 - Each question is independent — there is no conversation memory.
 - Generated answers are not persisted yet.
 - `sources` are retrieved chunks, not guaranteed citations; the model is instructed to cite them, but this is not enforced.
@@ -728,6 +729,16 @@ The `search` and `ask` packages test the orchestrator clients and HTTP handlers 
 - [x] answers with sources;
 - [x] an honest “no data” when nothing is found;
 - [x] Go proxy, Python endpoint, and tests.
+
+### Phase D.1 — RAG relevance threshold (planned)
+
+- [ ] add `MIN_RELEVANCE_SCORE` (planned default: `0.30`);
+- [ ] filter retrieved chunks by score before calling the LLM;
+- [ ] return the no-data answer when all chunks are below the threshold;
+- [ ] keep `/search` unfiltered;
+- [ ] add unit tests and an E2E check for an unrelated question.
+
+On the current dataset, relevant questions score roughly `0.48–0.76`, while unrelated questions score roughly `0.01–0.25`. The threshold must be recalibrated if the embedding model changes.
 
 ### Phase E — files
 

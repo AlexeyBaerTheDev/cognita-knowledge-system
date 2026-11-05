@@ -1,5 +1,6 @@
 from app.ollama.ollama import embed, chat
 from app.db.db import search_chunks
+from app.config.config import get_min_relevance_score
 
 SYSTEM_PROMPT = (
     "You are an assistant for a local knowledge base. "
@@ -57,6 +58,8 @@ async def answer_question(pool, question: str, limit: int = 5) -> dict:
 
     rows = await search_chunks(pool, vectors[0], limit)
 
+    min_score = get_min_relevance_score
+
     sources = [
         {
             "documentId": row["document_id"],
@@ -65,6 +68,7 @@ async def answer_question(pool, question: str, limit: int = 5) -> dict:
             "score":      float(row["score"]),
         }
         for row in rows
+        if float(row["score"]) >= min_score
     ]
 
     if not sources:
