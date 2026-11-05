@@ -1,5 +1,6 @@
 import pytest
 
+from app.config.config import get_min_relevance_score
 from app.rag import rag as rag_module
 from app.rag.rag import NO_DATA_ANSWER, answer_question, build_messages
 
@@ -142,3 +143,96 @@ async def test_answer_question_rejects_empty_embedding(monkeypatch):
 
     with pytest.raises(RuntimeError, match="embedding returned no vectors"):
         await answer_question(object(), "кошка", 5)
+
+
+@pytest.mark.asyncio
+async def test_answer_question_filters_low_scores(monkeypatch):
+    async def fake_embed(texts):
+        return [[0.1, 0.2]]
+
+    async def fake_search(pool, vector, limit):
+        return [
+            {
+                "document_id": "doc-low",
+                "chunk_index": 0,
+                "content": "low chunk",
+                "score": 0.2,
+            },
+            {
+                "document_id": "doc-high",
+                "chunk_index": 1,
+                "content": "high chunk",
+                "score": 0.8,
+            },
+        ]
+
+    captured_messages = {}
+
+    async def fake_chat(messages):
+        captured_messages["messages"] = messages
+        return "High chunk [1]."
+
+    monkeypatch.setattr(rag_module, "embed", fake_embed)
+    monkeypatch.setattr(rag_module, "search_chunks", fake_search)
+    monkeypatch.setattr(rag_module, "chat", fake_chat)
+    monkeypatch.setattr(rag_module, "get_min_relevance_score", lambda: 0.5)
+
+    result = await answer_question(object(), "кошка", 2)
+
+    assert result["answer"] == "High chunk [1]."
+    assert [source["documentId"] for source in result["sources"]] == ["doc-high"]
+    assert "[1] high chunk" in captured_messages["messages"][1]["content"]
+    assert "low chunk" not in captured_messages["messages"][1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_answer_question_all_scores_below_threshold_skips_chat(monkeypatch):
+    async def fake_embed(texts):
+        return [[0.1, 0.2]]
+
+    async def fake_search(pool, vector, limit):
+        return [
+            {
+                "document_id": "doc-low",
+                "chunk_index": 0,
+                "content": "low chunk",
+                "score": 0.1,
+            }
+        ]
+
+    chat_called = False
+
+    async def fake_chat(messages):
+        nonlocal chat_called
+        chat_called = True
+        return "should not be called"
+
+    monkeypatch.setattr(rag_module, "embed", fake_embed)
+    monkeypatch.setattr(rag_module, "search_chunks", fake_search)
+    monkeypatch.setattr(rag_module, "chat", fake_chat)
+    monkeypatch.setattr(rag_module, "get_min_relevance_score", lambda: 0.5)
+
+    result = await answer_question(object(), "кошка", 5)
+
+    assert result == {"answer": NO_DATA_ANSWER, "sources": []}
+    assert chat_called is False
+
+
+def test_get_min_relevance_score_default(monkeypatch):
+    monkeypatch.delenv("MIN_RELEVANCE_SCORE", raising=False)
+
+    assert get_min_relevance_score() == pytest.approx(0.30)
+
+
+def test_get_min_relevance_score_from_env(monkeypatch):
+    monkeypatch.setenv("MIN_RELEVANCE_SCORE", "0.45")
+
+    assert get_min_relevance_score() == pytest.approx(0.45)
+
+
+@pytest.mark.parametrize("value", ["abc", "1.5", "-0.1"])
+def test_get_min_relevance_score_rejects_invalid(monkeypatch, value):
+    monkeypatch.setenv("MIN_RELEVANCE_SCORE", value)
+
+    with pytest.raises(RuntimeError, match="MIN_RELEVANCE_SCORE"):
+        get_min_relevance_score()

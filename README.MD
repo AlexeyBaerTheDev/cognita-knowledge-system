@@ -125,6 +125,7 @@ REDIS_URL=redis://cache:6379
 OLLAMA_URL=http://ollama:11434
 EMBEDDING_MODEL=embeddinggemma
 LLM_MODEL=qwen3:8b
+MIN_RELEVANCE_SCORE=0.30
 
 API_PORT=8080
 ORCHESTRATOR_URL=http://orchestrator:8000
@@ -255,6 +256,7 @@ Response `200`:
 | `OLLAMA_URL` | Ollama address | `http://ollama:11434` |
 | `EMBEDDING_MODEL` | embedding model | `embeddinggemma` |
 | `LLM_MODEL` | generation model for RAG answers | `qwen3:8b` |
+| `MIN_RELEVANCE_SCORE` | minimum cosine similarity for RAG context | `0.30` |
 | `API_PORT` | Go API port | `8080` |
 | `ORCHESTRATOR_URL` | Go API → orchestrator | `http://orchestrator:8000` |
 | `WORKER_PORT` | reserved | `8000` |
@@ -418,7 +420,7 @@ Response `200`:
 }
 ```
 
-The endpoint retrieves the top-k chunks, sends them to the LLM as numbered context fragments, and returns the generated answer together with the retrieved sources. `[1]` in the answer corresponds to `sources[0]`.
+The endpoint retrieves the top-k chunks, discards chunks with `score < MIN_RELEVANCE_SCORE` (default `0.30`), sends the remaining chunks to the LLM as numbered context fragments, and returns the generated answer together with the retrieved sources. `[1]` in the answer corresponds to `sources[0]`.
 
 If no relevant chunks are found, the response is still `200`, but `answer` contains a “no data” message and `sources` is `[]`. The LLM is not called in that case.
 
@@ -506,7 +508,7 @@ The HNSW index `idx_chunks_embedding` (`vector_cosine_ops`) makes the nearest-ne
    LIMIT $2
    ```
 5. Only chunks from documents with `status = 'READY'` are considered.
-6. If no chunks are found, the orchestrator returns `200` with a “no data” answer and `sources: []`. The LLM is not called.
+6. Chunks with `score < MIN_RELEVANCE_SCORE` are discarded. The default is `0.30`. If no chunks remain, the orchestrator returns `200` with a “no data” answer and `sources: []`; the LLM is not called.
 7. Otherwise, the chunks are formatted as numbered fragments:
    ```
    [1] first chunk
@@ -659,7 +661,7 @@ Current suite covers ingestion, search, and RAG.
 | `test_ingest.py` | step order, all error paths, idempotency |
 | `test_worker.py` | payload parsing, broken JSON, job failure |
 | `test_search.py` | search SQL arguments, `/search` validation and response mapping |
-| `test_rag.py` | prompt construction, source numbering, no-data path, validation |
+| `test_rag.py` | prompt construction, source numbering, no-data path, relevance threshold, validation |
 | `test_ask.py` | `/ask` validation, response mapping, no-data response |
 
 Integration tests are marked with `@pytest.mark.integration` and require running Redis/Ollama:
@@ -695,7 +697,7 @@ The `search` and `ask` packages test the orchestrator clients and HTTP handlers 
 - Search does not filter by `embedding_model`; changing the embedding model requires reindexing.
 - RAG answers are not streamed; the response is returned after the LLM finishes.
 - RAG uses top-k vector search only; there is no reranking or query expansion.
-- RAG does not apply a relevance threshold yet: any non-empty top-k result is sent to the LLM. A configurable threshold is planned.
+- The RAG relevance threshold is global and model-specific; changing the embedding model requires recalibration.
 - Each question is independent — there is no conversation memory.
 - Generated answers are not persisted yet.
 - `sources` are retrieved chunks, not guaranteed citations; the model is instructed to cite them, but this is not enforced.
@@ -730,13 +732,13 @@ The `search` and `ask` packages test the orchestrator clients and HTTP handlers 
 - [x] an honest “no data” when nothing is found;
 - [x] Go proxy, Python endpoint, and tests.
 
-### Phase D.1 — RAG relevance threshold (planned)
+### Phase D.1 — RAG relevance threshold ✅
 
-- [ ] add `MIN_RELEVANCE_SCORE` (planned default: `0.30`);
-- [ ] filter retrieved chunks by score before calling the LLM;
-- [ ] return the no-data answer when all chunks are below the threshold;
-- [ ] keep `/search` unfiltered;
-- [ ] add unit tests and an E2E check for an unrelated question.
+- [x] add `MIN_RELEVANCE_SCORE` (default: `0.30`);
+- [x] filter retrieved chunks by score before calling the LLM;
+- [x] return the no-data answer when all chunks are below the threshold;
+- [x] keep `/search` unfiltered;
+- [x] add unit tests and an E2E check for an unrelated question.
 
 On the current dataset, relevant questions score roughly `0.48–0.76`, while unrelated questions score roughly `0.01–0.25`. The threshold must be recalibrated if the embedding model changes.
 

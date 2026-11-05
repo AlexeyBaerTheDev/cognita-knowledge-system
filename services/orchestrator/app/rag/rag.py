@@ -52,13 +52,13 @@ async def answer_question(pool, question: str, limit: int = 5) -> dict:
     if not 1 <= limit <= 20:
         raise ValueError("limit must be between 1 and 20")
 
+    min_score = get_min_relevance_score()
+
     vectors = await embed([question])
     if not vectors:
         raise RuntimeError("embedding returned no vectors")
 
     rows = await search_chunks(pool, vectors[0], limit)
-
-    min_score = get_min_relevance_score
 
     sources = [
         {
