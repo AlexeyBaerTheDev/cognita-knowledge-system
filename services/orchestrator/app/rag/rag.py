@@ -53,12 +53,9 @@ async def answer_question(pool, question: str, limit: int = 5) -> dict:
 
     vectors = await embed([question])
     if not vectors:
-        raise RuntimeError(f"embedding returned no vectors")
+        raise RuntimeError("embedding returned no vectors")
 
     rows = await search_chunks(pool, vectors[0], limit)
-
-    if not vectors:
-        raise RuntimeError("embedding returned no vectors")
 
     sources = [
         {
