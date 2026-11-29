@@ -1,8 +1,8 @@
 # Cognita
 
-A local knowledge system: it accepts text, splits it into chunks asynchronously, computes embeddings, stores everything in PostgreSQL with pgvector, and answers questions using the retrieved context.
+A local knowledge system: it accepts text and PDF/TXT files, extracts text, splits it into chunks asynchronously, computes embeddings, stores everything in PostgreSQL with pgvector, and answers questions using the retrieved context.
 
-> Current status: **MVP ingestion + semantic search + RAG**. Text upload, vector index construction, search, and RAG answers with sources are implemented.
+> Current status: **MVP ingestion + semantic search + RAG**. Text upload, PDF/TXT file upload with text extraction, vector index construction, search, and RAG answers with sources are implemented. OCR and URL import are not supported yet.
 
 ---
 
@@ -30,19 +30,23 @@ A local knowledge system: it accepts text, splits it into chunks asynchronously,
 ## Features
 
 - accept text over HTTP;
+- accept `.pdf` and `.txt` files over HTTP, up to 20 MiB;
+- validate file type and PDF magic bytes in the Go API;
+- store uploaded files in a shared `UPLOAD_DIR` volume;
+- extract text from PDFs with `pypdf` and from UTF-8 TXT files in the worker;
 - create a document and a processing job;
 - process the job asynchronously in a separate worker;
 - split text into overlapping chunks;
 - compute embeddings through Ollama (`embeddinggemma`, 768 dimensions);
 - store chunks and vectors in PostgreSQL + pgvector;
-- track status and progress;
+- track status and progress for text and file ingestion;
 - handle failures correctly: the document and the job both become `FAILED`;
 - search processed documents by meaning and return the best-matching chunks;
 - answer questions with Ollama (`qwen3:8b`) using the retrieved chunks as context;
 - return numbered sources alongside the answer;
 - return an honest “no data” answer when nothing relevant is found.
 
-Not available yet: file/PDF upload, retries, authentication, and streaming responses.
+Not available yet: OCR for scanned PDFs, URL import, retries, authentication, and streaming responses.
 
 ---
 
@@ -81,7 +85,9 @@ Search path: `Client → Go API → Orchestrator → Ollama + PostgreSQL → Go 
 
 Ask path: `Client → Go API → Orchestrator → PostgreSQL (retrieve) → Ollama (chat) → Go API → Client`.
 
-Core principle: **the Go API does not process documents or compute embeddings**. It creates records, pushes a job into the queue, and proxies search and ask requests. Ingestion is done by a separate worker; search and RAG are handled by the Python orchestrator. Both reuse the same `app/` modules.
+Uploaded files are stored in a shared volume (`upload_data` in Docker Compose) mounted at `/data/uploads` in both `api` and `worker`. The Go API writes the file; the worker reads it for text extraction.
+
+Core principle: **the Go API does not parse documents or compute embeddings**. It validates and stores uploads, creates records, pushes a job into the queue, and proxies search and ask requests. Text extraction, chunking, and embeddings are done by a separate worker; search and RAG are handled by the Python orchestrator. Both reuse the same `app/` modules.
 
 ---
 
@@ -91,6 +97,7 @@ Core principle: **the Go API does not process documents or compute embeddings**.
 |---|---|
 | API | Go 1.26, `net/http`, `pgx/v5`, `go-redis/v9` |
 | Orchestrator | Python 3.11+, FastAPI, asyncpg, redis-py |
+| PDF extraction | `pypdf` |
 | Queue | Redis 7 (`LPUSH` + `BRPOP`) |
 | Database | PostgreSQL 16 + pgvector (`vector(768)`, HNSW) |
 | Embeddings | Ollama, `embeddinggemma` |
@@ -129,10 +136,12 @@ MIN_RELEVANCE_SCORE=0.30
 
 API_PORT=8080
 ORCHESTRATOR_URL=http://orchestrator:8000
+UPLOAD_DIR=/data/uploads
 ```
 
 > Inside Docker the hostnames are `database`, `cache`, `ollama`, and `orchestrator`.
 > The local `make run-server` / `make run-worker` targets replace them with `localhost`.
+> `UPLOAD_DIR` must be the same shared directory for the API and the worker. In Docker Compose it is `/data/uploads`; local targets use `./data/uploads`.
 
 ### 2. Start the stack
 
@@ -156,6 +165,8 @@ curl http://localhost:8000/ready    # Ollama + Redis
 
 ### 4. Create the first document
 
+From text:
+
 ```bash
 curl -s -X POST http://localhost:8080/api/v1/documents \
   -H 'Content-Type: application/json' \
@@ -172,20 +183,33 @@ Response `202 Accepted`:
 }
 ```
 
-After a few seconds:
+From a file:
+
+```bash
+curl -s -F "file=@/path/to/sample.pdf" \
+  http://localhost:8080/api/v1/documents/upload
+```
+
+The response has the same `{documentId, jobId, status}` shape. Supported files are `.pdf` and `.txt`, up to 20 MiB. PDFs must contain a text layer; scanned PDFs are not supported yet.
+
+After a few seconds, poll the job or inspect the database:
+
+```bash
+curl -s http://localhost:8080/api/v1/jobs/<jobId>
+```
 
 ```bash
 make db-shell
 ```
 
 ```sql
-SELECT id, status FROM documents ORDER BY created_at DESC LIMIT 3;
-SELECT status, current_step, progress FROM processing_jobs ORDER BY created_at DESC LIMIT 3;
+SELECT id, source_type, status FROM documents ORDER BY created_at DESC LIMIT 3;
+SELECT job_type, status, current_step, progress FROM processing_jobs ORDER BY created_at DESC LIMIT 3;
 SELECT chunk_index, vector_dims(embedding), embedding_model
 FROM document_chunks ORDER BY created_at DESC LIMIT 5;
 ```
 
-Expected: `documents.status = 'READY'`, `progress = 100`, `vector_dims = 768`.
+Expected: `documents.status = 'READY'`, `progress = 100`, `vector_dims = 768`. Text jobs have `job_type = 'ingest'`; file jobs have `job_type = 'ingest_file'`.
 
 ### 5. Search
 
@@ -260,7 +284,9 @@ Response `200`:
 | `API_PORT` | Go API port | `8080` |
 | `ORCHESTRATOR_URL` | Go API → orchestrator | `http://orchestrator:8000` |
 | `WORKER_PORT` | reserved | `8000` |
-| `UPLOAD_DIR` | file storage directory (future) | `/data/uploads` |
+| `UPLOAD_DIR` | shared directory for uploaded files; must be the same volume in `api` and `worker` | `/data/uploads` |
+
+The 20 MiB upload limit is a code constant in `services/api/document/documents.go`, not an environment variable.
 
 `.env` is listed in `.gitignore`. Only `.env.example` is committed.
 
@@ -275,6 +301,7 @@ Response `200`:
 | `GET` | `/health` | liveness, always `200` |
 | `GET` | `/ready` | checks Postgres and Redis |
 | `POST` | `/api/v1/documents` | create a document from text |
+| `POST` | `/api/v1/documents/upload` | upload a `.pdf` or `.txt` file |
 | `GET` | `/api/v1/documents/{id}` | get document status and metadata |
 | `GET` | `/api/v1/jobs/{id}` | get processing job status |
 | `POST` | `/api/v1/search` | semantic search over `READY` documents |
@@ -303,6 +330,37 @@ Errors:
 - `400` — invalid JSON or empty `text`;
 - `500` — database or Redis error.
 
+#### `POST /api/v1/documents/upload`
+
+Multipart form with a single `file` field:
+
+```bash
+curl -F "file=@sample.pdf" http://localhost:8080/api/v1/documents/upload
+```
+
+- supported extensions: `.pdf` and `.txt` (case-insensitive);
+- maximum file size: 20 MiB;
+- PDF files must start with `%PDF-`; this is a cheap sanity check, not full PDF validation;
+- TXT files must be UTF-8.
+
+Response `202`:
+
+```json
+{
+  "documentId": "uuid",
+  "jobId": "uuid",
+  "status": "PENDING"
+}
+```
+
+The API stores the file as `<documentId>.<ext>` in `UPLOAD_DIR`, creates a document with `sourceType = "file"`, and creates a job with `jobType = "ingest_file"`.
+
+Errors:
+
+- `400` — missing `file`, unsupported type, empty file, invalid PDF header, or invalid multipart body;
+- `413` — file is larger than 20 MiB;
+- `500` — storage, database, or Redis error.
+
 #### `GET /api/v1/documents/{id}`
 
 Returns document status and metadata.
@@ -319,6 +377,8 @@ Response `200`:
   "updatedAt": "2026-01-01T00:00:00Z"
 }
 ```
+
+`sourceType` is `text` or `file`. For file documents, `content` is empty until extraction completes; after the job succeeds, it contains the extracted text. File metadata (`originalFilename`, `mimeType`, `storagePath`) is stored in the database but is not exposed by this endpoint yet.
 
 Errors:
 
@@ -348,6 +408,8 @@ Response `200`:
   "finishedAt": "2026-01-01T00:00:02Z"
 }
 ```
+
+`jobType` is `ingest` for text documents and `ingest_file` for uploaded files.
 
 Errors:
 
@@ -446,20 +508,30 @@ The Go ask client uses a `150s` timeout, and the Go HTTP server has a `180s` wri
 
 ## How ingestion works
 
-1. The Go API receives text and inserts records:
-   - `documents` → `PENDING`;
-   - `processing_jobs` → `PENDING`.
-2. The API runs `LPUSH jobs` with `{jobId, documentId}` and returns `202`.
-3. The worker runs `BRPOP jobs` (FIFO) and calls `process_job`.
-4. `process_job`:
+1. The Go API receives either JSON text or a multipart file.
+2. For text, it inserts a document with `source_type = 'text'` and `content`, plus a `PENDING` job with `job_type = 'ingest'`.
+3. For a file, it:
+   - validates the extension and the 20 MiB size limit;
+   - checks that PDFs start with `%PDF-`;
+   - saves the file atomically as `<documentId>.<ext>` in `UPLOAD_DIR`;
+   - inserts a document with `source_type = 'file'`, `original_filename`, `mime_type`, `storage_path`, and empty `content`;
+   - inserts a `PENDING` job with `job_type = 'ingest_file'`.
+4. The API runs `LPUSH jobs` with `{jobId, documentId}` and returns `202`.
+5. The worker runs `BRPOP jobs` (FIFO) and calls `process_job`.
+6. `process_job`:
    1. checks whether the job has already succeeded;
    2. sets the job to `RUNNING` and the document to `PROCESSING`;
-   3. reads `documents.content`;
-   4. splits the text into chunks (1000 characters, 150 overlap);
-   5. computes embeddings in batches of 32;
-   6. atomically replaces the chunks (`DELETE` + `INSERT` in one transaction);
-   7. sets the document to `READY` and the job to `SUCCEEDED`.
-5. On any error, both the document and the job become `FAILED`, and `error_message` records the reason.
+   3. resolves the text:
+      - `ingest` → reads `documents.content`;
+      - `ingest_file` → uses `documents.content` if it is already set; otherwise resolves `storage_path` under `UPLOAD_DIR`, extracts PDF text with `pypdf` or UTF-8 TXT text, and stores the result in `documents.content`;
+   4. rejects empty text;
+   5. splits the text into chunks (1000 characters, 150 overlap);
+   6. computes embeddings in batches of 32;
+   7. atomically replaces the chunks (`DELETE` + `INSERT` in one transaction);
+   8. sets the document to `READY` and the job to `SUCCEEDED`.
+7. On any error, both the document and the job become `FAILED`, and `error_message` records the reason. A scanned PDF fails with `PDF contains no extractable text; OCR is not supported yet`.
+
+File jobs report `current_step = 'extract'` at 10%, then `chunk`, `embed`, and `store` at 30%, 70%, and 90%.
 
 ### Statuses
 
@@ -476,6 +548,9 @@ processing_jobs:  PENDING → RUNNING → SUCCEEDED
 - `replace_chunks` runs in a transaction: readers see either the old chunk set or the new one.
 - Embeddings are computed **before** old chunks are deleted: if Ollama fails, the previous index is preserved.
 - The document status is updated before the job status: if the process crashes between the two, the document is already searchable and the job can be reprocessed.
+- Uploaded files are written to a temporary file and atomically renamed, so the worker never sees a partially written file.
+- If the database insert fails, the saved file is removed. If the Redis push fails, both the saved file and the document are removed.
+- PDF validation in the Go API checks only the magic bytes. Full parsing and text extraction happen in the worker with `pypdf`.
 
 ---
 
@@ -535,11 +610,13 @@ Timeouts:
 
 | Table | Purpose |
 |---|---|
-| `documents` | document: `source_type`, `content`, `status`, metadata |
+| `documents` | document: `source_type`, `content`, `original_filename`, `mime_type`, `storage_path`, status, timestamps |
 | `document_metadata` | author, date, URL, page count |
 | `document_chunks` | chunks: `content`, `start_offset`, `end_offset`, `embedding vector(768)` |
-| `processing_jobs` | jobs: `status`, `current_step`, `progress`, `attempts` |
+| `processing_jobs` | jobs: `job_type` (`ingest` or `ingest_file`), `status`, `current_step`, `progress`, `attempts` |
 | `generated_results` | generation results (future) |
+
+`source_type` is `text` or `file`. For file documents, `storage_path` is relative to `UPLOAD_DIR`; `content` is filled after extraction. `document_metadata.file_size` and `page_count` are not populated yet.
 
 Indexes:
 
@@ -561,7 +638,7 @@ cognita/
 │   ├── api/                        # Go
 │   │   ├── cmd/server/main.go
 │   │   ├── db/postgres.go
-│   │   ├── document/               # handler, service, repository
+│   │   ├── document/               # handler, service, repository, storage
 │   │   ├── search/                 # client, handler, types
 │   │   ├── ask/                    # RAG client, handler, types
 │   │   ├── queue/redis.go
@@ -575,15 +652,16 @@ cognita/
 │       │   ├── ollama/ollama.py
 │       │   ├── pipeline/
 │       │   │   ├── chunking.py
+│       │   │   ├── extract.py      # PDF/TXT text extraction
 │       │   │   └── ingest.py
 │       │   ├── rag/rag.py          # prompt construction and RAG flow
 │       │   ├── queue/redis.py
 │       │   ├── main.py             # FastAPI, /search, /ask
 │       │   └── worker.py           # worker entrypoint
-│       ├── tests/                  # includes test_search.py, test_rag.py, test_ask.py
+│       ├── tests/                  # includes test_extract.py, test_ingest.py, test_search.py, test_rag.py, test_ask.py
 │       ├── Dockerfile
 │       └── pyproject.toml
-└── data/uploads/                   # file volume (future)
+└── data/uploads/                   # local UPLOAD_DIR for make run-server/worker
 ```
 
 ---
@@ -651,14 +729,15 @@ cd services/orchestrator
 ../../.venv/bin/python -m pytest
 ```
 
-Current suite covers ingestion, search, and RAG.
+Current suite covers ingestion of text and files, search, and RAG.
 
 | File | Coverage |
 |---|---|
 | `test_chunking.py` | splitting, overlap, offsets, invalid parameters |
 | `test_ollama.py` | batching, response errors, chat errors, live Ollama check |
 | `test_queue.py` | serialization, FIFO, length, ping, close |
-| `test_ingest.py` | step order, all error paths, idempotency |
+| `test_ingest.py` | text and file ingestion, extraction, step order, all error paths, idempotency |
+| `test_extract.py` | PDF/TXT extraction, empty PDF, unsupported extension |
 | `test_worker.py` | payload parsing, broken JSON, job failure |
 | `test_search.py` | search SQL arguments, `/search` validation and response mapping |
 | `test_rag.py` | prompt construction, source numbering, no-data path, relevance threshold, validation |
@@ -679,7 +758,7 @@ cd services/api
 go test ./...
 ```
 
-The `document` integration tests are skipped unless `TEST_DATABASE_URL` is set:
+The `document` package includes unit tests for file storage validation and upload-handler errors, plus repository integration tests. The integration tests are skipped unless `TEST_DATABASE_URL` is set:
 
 ```bash
 TEST_DATABASE_URL="postgres://postgres:password123@localhost:5432/knowledge?sslmode=disable" \
@@ -692,7 +771,12 @@ The `search` and `ask` packages test the orchestrator clients and HTTP handlers 
 
 ## Limitations
 
-- Only plain text is accepted. PDF, OCR, URLs, and files come later.
+- Files are limited to `.pdf` and `.txt`, up to 20 MiB; OCR for scanned PDFs and URL import are not supported.
+- PDFs must contain a text layer; image-only/scanned PDFs fail with an extraction error.
+- TXT extraction assumes UTF-8.
+- The Go API checks only the `%PDF-` magic bytes; full PDF parsing happens in the worker with `pypdf`.
+- Uploaded files are not deleted after processing, so storage grows until manual cleanup.
+- `GET /api/v1/documents/{id}` does not expose `original_filename`, `mime_type`, or `storage_path` yet.
 - Search returns chunks, not whole documents.
 - Search does not filter by `embedding_model`; changing the embedding model requires reindexing.
 - RAG answers are not streamed; the response is returned after the LLM finishes.
@@ -742,10 +826,16 @@ The `search` and `ask` packages test the orchestrator clients and HTTP handlers 
 
 On the current dataset, relevant questions score roughly `0.48–0.76`, while unrelated questions score roughly `0.01–0.25`. The threshold must be recalibrated if the embedding model changes.
 
-### Phase E — files
+### Phase E — files 🟡
 
-- [ ] upload, `storage_path`, PDF parsing, OCR, URL import;
-- [ ] a separate `job_type` for text extraction.
+- [x] upload `.pdf` and `.txt` files up to 20 MiB;
+- [x] store files in shared `UPLOAD_DIR`, save `storage_path` and file metadata;
+- [x] validate file type and PDF magic bytes in the Go API;
+- [x] extract PDF text with `pypdf` and UTF-8 TXT text in the worker;
+- [x] use `job_type = 'ingest_file'` for file ingestion;
+- [ ] OCR for scanned PDFs;
+- [ ] URL import;
+- [ ] file cleanup / retention policy.
 
 ### Phase F — reliability
 
@@ -794,6 +884,35 @@ Or manually:
 ```bash
 docker compose exec ollama ollama pull embeddinggemma
 docker compose exec ollama ollama pull qwen3:8b
+```
+
+### `POST /api/v1/documents/upload` returns `400`
+
+Check the file:
+
+- only `.pdf` and `.txt` extensions are accepted;
+- the file must not be empty;
+- PDFs must start with `%PDF-`;
+- the multipart field must be named `file`.
+
+### `POST /api/v1/documents/upload` returns `413`
+
+The file is larger than 20 MiB. The limit is a code constant in `services/api/document/documents.go`.
+
+### A file job fails with `PDF contains no extractable text; OCR is not supported yet`
+
+The PDF is scanned or image-only. Upload a PDF with a text layer, or add OCR support (not implemented).
+
+### A file job fails with `No such file or directory`
+
+The API and worker must share the same `UPLOAD_DIR`. In Docker Compose both mount the `upload_data` volume at `/data/uploads`. For local runs, `make run-server` and `make run-worker` use `./data/uploads`.
+
+### `ModuleNotFoundError: No module named 'pypdf'`
+
+The orchestrator or worker container is older than the code. Rebuild it:
+
+```bash
+docker compose up -d --build orchestrator worker
 ```
 
 ### `ready` returns `not ready`
