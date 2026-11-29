@@ -60,7 +60,7 @@ func TestCreateHandlerEmptyText(t *testing.T) {
 func TestGetDocumentHandlerOK(t *testing.T) {
 	pool := testPool(t)
 	repo := NewRepository(pool)
-	svc := NewService(repo, nil)
+	svc := NewService(repo, nil, "")
 	ctx := context.Background()
 
 	docID := uuid.NewString()
@@ -95,7 +95,7 @@ func TestGetDocumentHandlerOK(t *testing.T) {
 
 func TestGetDocumentHandlerNotFound(t *testing.T) {
 	pool := testPool(t)
-	svc := NewService(NewRepository(pool), nil)
+	svc := NewService(NewRepository(pool), nil, "")
 
 	id := uuid.NewString()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/documents/"+id, nil)
@@ -112,7 +112,7 @@ func TestGetDocumentHandlerNotFound(t *testing.T) {
 func TestGetJobHandlerOK(t *testing.T) {
 	pool := testPool(t)
 	repo := NewRepository(pool)
-	svc := NewService(repo, nil)
+	svc := NewService(repo, nil, "")
 	ctx := context.Background()
 
 	docID := uuid.NewString()
@@ -147,7 +147,7 @@ func TestGetJobHandlerOK(t *testing.T) {
 
 func TestGetJobHandlerNotFound(t *testing.T) {
 	pool := testPool(t)
-	svc := NewService(NewRepository(pool), nil)
+	svc := NewService(NewRepository(pool), nil, "")
 
 	id := uuid.NewString()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/jobs/"+id, nil)

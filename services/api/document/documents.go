@@ -8,11 +8,21 @@ import (
 var (
 	ErrNotFound  = errors.New("not found")
 	ErrInvalidID = errors.New("invalid id")
+
+	ErrFileTooLarge        = errors.New("file is too large")
+	ErrEmptyFile           = errors.New("file is empty")
+	ErrInvalidPDF          = errors.New("file is not a valid PDF")
+	ErrUnsupportedFileType = errors.New("only .pdf and .txt files are supported")
 )
 
 const (
 	SourceTypeText = "text"
-	JobTypeIngest  = "ingest"
+	SourceTypeFile = "file"
+
+	JobTypeIngest     = "ingest"
+	JobTypeIngestFile = "ingest_file"
+
+	MaxUploadSize int64 = 20 << 20 // 20 MiB
 )
 
 type Document struct {

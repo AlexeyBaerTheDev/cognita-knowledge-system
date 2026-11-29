@@ -3,6 +3,10 @@ package document
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
@@ -11,12 +15,27 @@ import (
 const queueName = "jobs"
 
 type Service struct {
-	repo *Repository
-	rdb  *redis.Client
+	repo      *Repository
+	rdb       *redis.Client
+	uploadDir string
 }
 
-func NewService(repo *Repository, rdb *redis.Client) *Service {
-	return &Service{repo: repo, rdb: rdb}
+func NewService(repo *Repository, rdb *redis.Client, uploadDir string) *Service {
+	return &Service{repo: repo, rdb: rdb, uploadDir: uploadDir}
+}
+
+func (s *Service) publishJob(ctx context.Context, jobID, docID string) error {
+	payload, err := json.Marshal(map[string]string{
+		"jobId":      jobID,
+		"documentId": docID,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal job: %w", err)
+	}
+	if err := s.rdb.LPush(ctx, queueName, payload).Err(); err != nil {
+		return fmt.Errorf("push job: %w", err)
+	}
+	return nil
 }
 
 // get text, save document, create job, push into redis and return job id and document id
@@ -28,19 +47,39 @@ func (s *Service) CreateFromText(ctx context.Context, text string) (string, stri
 		return "", "", err
 	}
 
-	// push job to queue
-	payload, err := json.Marshal(map[string]string{
-		"jobId":      jobId,
-		"documentId": docId,
-	})
-	if err != nil {
-		return "", "", err
-	}
-	if err := s.rdb.LPush(ctx, queueName, payload).Err(); err != nil {
+	if err := s.publishJob(ctx, jobId, docId); err != nil {
+		_ = s.repo.DeleteDocument(ctx, docId)
 		return "", "", err
 	}
 
 	return docId, jobId, nil
+}
+
+func (s *Service) CreateFromFile(ctx context.Context, file io.Reader, originalName string) (string, string, error) {
+	originalName = filepath.Base(originalName)
+
+	docID := uuid.NewString()
+	jobID := uuid.NewString()
+
+	storagePath, mime, _, err := SaveUploadedFile(s.uploadDir, docID, originalName, file)
+	if err != nil {
+		return "", "", err
+	}
+
+	if err := s.repo.CreateFileDocumentWithJob(
+		ctx, docID, jobID, originalName, mime, storagePath,
+	); err != nil {
+		_ = os.Remove(filepath.Join(s.uploadDir, storagePath))
+		return "", "", err
+	}
+
+	if err := s.publishJob(ctx, jobID, docID); err != nil {
+		_ = s.repo.DeleteDocument(ctx, docID)
+		_ = os.Remove(filepath.Join(s.uploadDir, storagePath))
+		return "", "", err
+	}
+
+	return docID, jobID, nil
 }
 
 func (s *Service) GetDocument(ctx context.Context, id string) (*Document, error) {

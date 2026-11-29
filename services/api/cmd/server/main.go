@@ -45,8 +45,13 @@ func main() {
 
 	mux := http.NewServeMux()
 
+	uploadDir := os.Getenv("UPLOAD_DIR")
+	if uploadDir == "" {
+		uploadDir = "/data/uploads"
+	}
+
 	repo := document.NewRepository(pool)
-	svc := document.NewService(repo, rdb)
+	svc := document.NewService(repo, rdb, uploadDir)
 	document.RegisterRoutes(mux, svc)
 
 	searchClient := search.NewClient(orchestratorURL, nil)

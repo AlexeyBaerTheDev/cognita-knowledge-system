@@ -120,6 +120,80 @@ func TestCreateDocumentWithJobRollsBack(t *testing.T) {
 	}
 }
 
+func TestCreateFileDocumentWithJob(t *testing.T) {
+	pool := testPool(t)
+	repo := NewRepository(pool)
+	ctx := context.Background()
+
+	docID := uuid.NewString()
+	jobID := uuid.NewString()
+	storagePath := docID + ".pdf"
+	cleanupDocument(t, pool, docID)
+
+	if err := repo.CreateFileDocumentWithJob(
+		ctx, docID, jobID, "report.pdf", "application/pdf", storagePath,
+	); err != nil {
+		t.Fatalf("CreateFileDocumentWithJob: %v", err)
+	}
+
+	doc, err := repo.GetDocument(ctx, docID)
+	if err != nil {
+		t.Fatalf("GetDocument: %v", err)
+	}
+	if doc.SourceType != SourceTypeFile {
+		t.Errorf("source type = %q, want %q", doc.SourceType, SourceTypeFile)
+	}
+	if doc.Content != "" {
+		t.Errorf("content = %q, want empty string", doc.Content)
+	}
+
+	var originalFilename, mimeType, savedPath string
+	if err := pool.QueryRow(ctx, `
+		SELECT original_filename, mime_type, storage_path
+		FROM documents
+		WHERE id = $1::uuid`, docID,
+	).Scan(&originalFilename, &mimeType, &savedPath); err != nil {
+		t.Fatalf("select file metadata: %v", err)
+	}
+	if originalFilename != "report.pdf" {
+		t.Errorf("original filename = %q, want report.pdf", originalFilename)
+	}
+	if mimeType != "application/pdf" {
+		t.Errorf("mime type = %q, want application/pdf", mimeType)
+	}
+	if savedPath != storagePath {
+		t.Errorf("storage path = %q, want %q", savedPath, storagePath)
+	}
+
+	job, err := repo.GetJob(ctx, jobID)
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	if job.JobType != JobTypeIngestFile {
+		t.Errorf("job type = %q, want %q", job.JobType, JobTypeIngestFile)
+	}
+}
+
+func TestDeleteDocument(t *testing.T) {
+	pool := testPool(t)
+	repo := NewRepository(pool)
+	ctx := context.Background()
+
+	docID := uuid.NewString()
+	jobID := uuid.NewString()
+	cleanupDocument(t, pool, docID)
+
+	if err := repo.CreateDocumentWithJob(ctx, docID, jobID, "to delete"); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := repo.DeleteDocument(ctx, docID); err != nil {
+		t.Fatalf("DeleteDocument: %v", err)
+	}
+	if _, err := repo.GetDocument(ctx, docID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+}
+
 func TestGetDocumentNullContent(t *testing.T) {
 	pool := testPool(t)
 	repo := NewRepository(pool)

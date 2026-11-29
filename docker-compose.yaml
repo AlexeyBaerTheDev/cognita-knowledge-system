@@ -42,6 +42,7 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@database:5432/${POSTGRES_DB}?sslmode=disable
       REDIS_URL: redis://cache:6379
       ORCHESTRATOR_URL: http://orchestrator:8000
+      UPLOAD_DIR: /data/uploads
     volumes:
       - upload_data:/data/uploads
     networks:

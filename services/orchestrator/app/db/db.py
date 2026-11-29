@@ -81,7 +81,8 @@ async def fetch_document(pool: asyncpg.Pool, doc_id: str) -> asyncpg.Record | No
         """
         SELECT source_type, 
                content, 
-               storage_path 
+               storage_path,
+               mime_type
         FROM documents 
         WHERE id=$1::uuid
         """,
@@ -94,7 +95,8 @@ async def fetch_job(pool: asyncpg.Pool, job_id: str) -> asyncpg.Record | None:
         """
         SELECT id, 
                document_id, 
-               status 
+               status,
+               job_type
         FROM processing_jobs 
         WHERE id=$1::uuid
         """,
@@ -144,4 +146,15 @@ async def search_chunks(pool, vector, limit):
         LIMIT $2
         """,
         vector, limit,
+    )
+
+async def set_document_content(pool, doc_id: str, content: str) -> None:
+    await pool.execute(
+        """
+        UPDATE documents
+        SET content=$2,
+            updated_at=now()
+        WHERE id=$1::uuid
+        """,
+        doc_id, content,
     )

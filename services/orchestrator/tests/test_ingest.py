@@ -7,11 +7,17 @@ from app.pipeline.chunking import Chunk
 class Fakes:
     def __init__(self):
         self.calls: list[tuple] = []
-        self.job = {"id": "job-1", "document_id": "doc-1", "status": "PENDING"}
+        self.job = {
+            "id": "job-1",
+            "document_id": "doc-1",
+            "status": "PENDING",
+            "job_type": "ingest",
+        }
         self.document = {
             "source_type": "text",
             "content": "hello world",
             "storage_path": None,
+            "mime_type": "text/plain",
         }
         self.chunks = [Chunk(index=0, text="hello world", start=0, end=11)]
         self.vectors = [[0.1] * 768]
@@ -20,6 +26,9 @@ class Fakes:
         self.replace_error = None
         self.failed_err = None
         self.embedding_model = "embeddinggemma"
+        self.extract_error = None
+        self.extracted_text = "extracted text"
+        self.saved_content = None
 
     def record(self, *call):
         self.calls.append(call)
@@ -59,6 +68,19 @@ def fakes(monkeypatch):
         f.record("set_job_failed", job_id)
         f.failed_err = err
 
+    async def set_document_content(pool, document_id, content):
+        f.record("set_document_content", document_id, content)
+        f.saved_content = content
+
+    def extract_text(path, mime_type):
+        f.record("extract_text", path, mime_type)
+        if f.extract_error is not None:
+            raise f.extract_error
+        return f.extracted_text
+
+    def get_upload_dir():
+        return "/uploads"
+
     def chunk_text(text):
         f.record("chunk_text", text)
         if f.chunk_error is not None:
@@ -86,6 +108,9 @@ def fakes(monkeypatch):
     monkeypatch.setattr(ingest, "set_job_progress", set_job_progress)
     monkeypatch.setattr(ingest, "set_job_done", set_job_done)
     monkeypatch.setattr(ingest, "set_job_failed", set_job_failed)
+    monkeypatch.setattr(ingest, "set_document_content", set_document_content)
+    monkeypatch.setattr(ingest, "extract_text", extract_text)
+    monkeypatch.setattr(ingest, "get_upload_dir", get_upload_dir)
     monkeypatch.setattr(ingest, "chunk_text", chunk_text)
     monkeypatch.setattr(ingest, "embed", embed)
     monkeypatch.setattr(ingest, "replace_chunks", replace_chunks)
@@ -125,6 +150,104 @@ async def test_process_job_happy_path(fakes):
     assert replace_call[2] == fakes.chunks
     assert replace_call[3] == fakes.vectors
     assert replace_call[4] == "embeddinggemma"
+
+
+@pytest.mark.asyncio
+async def test_ingest_file_extracts_text_and_saves_content(fakes):
+    fakes.job["job_type"] = "ingest_file"
+    fakes.document["content"] = None
+    fakes.document["storage_path"] = "doc-1.txt"
+    fakes.extracted_text = "text from file"
+    fakes.chunks = [Chunk(index=0, text="text from file", start=0, end=14)]
+    fakes.vectors = [[0.1] * 768]
+
+    await ingest.process_job(object(), "job-1", "doc-1")
+
+    assert fakes.names() == [
+        "fetch_job",
+        "set_job_running",
+        "set_document_status",
+        "fetch_document",
+        "set_job_progress",
+        "extract_text",
+        "set_document_content",
+        "chunk_text",
+        "set_job_progress",
+        "embed",
+        "set_job_progress",
+        "replace_chunks",
+        "set_job_progress",
+        "set_document_status",
+        "set_job_done",
+    ]
+    assert fakes.statuses() == ["PROCESSING", "READY"]
+
+    steps = [call[1] for call in fakes.calls if call[0] == "set_job_progress"]
+    assert steps == ["extract", "chunk", "embed", "store"]
+
+    extract_call = next(call for call in fakes.calls if call[0] == "extract_text")
+    assert extract_call[1] == "/uploads/doc-1.txt"
+    assert extract_call[2] == "text/plain"
+
+    assert fakes.saved_content == "text from file"
+
+    chunk_call = next(call for call in fakes.calls if call[0] == "chunk_text")
+    assert chunk_call[1] == "text from file"
+
+
+@pytest.mark.asyncio
+async def test_ingest_file_reuses_existing_content(fakes):
+    fakes.job["job_type"] = "ingest_file"
+    fakes.document["content"] = "already extracted"
+    fakes.document["storage_path"] = "doc-1.pdf"
+
+    await ingest.process_job(object(), "job-1", "doc-1")
+
+    assert "extract_text" not in fakes.names()
+    assert "set_document_content" not in fakes.names()
+
+    chunk_call = next(call for call in fakes.calls if call[0] == "chunk_text")
+    assert chunk_call[1] == "already extracted"
+
+
+@pytest.mark.asyncio
+async def test_ingest_file_extract_error_marks_failed(fakes):
+    fakes.job["job_type"] = "ingest_file"
+    fakes.document["content"] = None
+    fakes.document["storage_path"] = "doc-1.pdf"
+    fakes.extract_error = RuntimeError("bad pdf")
+
+    with pytest.raises(RuntimeError, match="bad pdf"):
+        await ingest.process_job(object(), "job-1", "doc-1")
+
+    assert fakes.statuses() == ["PROCESSING", "FAILED"]
+    assert "set_document_content" not in fakes.names()
+    assert "chunk_text" not in fakes.names()
+    assert "embed" not in fakes.names()
+
+
+@pytest.mark.asyncio
+async def test_ingest_file_without_storage_path_marks_failed(fakes):
+    fakes.job["job_type"] = "ingest_file"
+    fakes.document["content"] = None
+    fakes.document["storage_path"] = None
+
+    with pytest.raises(ValueError, match="storage_path"):
+        await ingest.process_job(object(), "job-1", "doc-1")
+
+    assert fakes.statuses() == ["PROCESSING", "FAILED"]
+    assert "extract_text" not in fakes.names()
+
+
+@pytest.mark.asyncio
+async def test_unknown_job_type_marks_failed(fakes):
+    fakes.job["job_type"] = "unknown"
+
+    with pytest.raises(ValueError, match="unsupported job type"):
+        await ingest.process_job(object(), "job-1", "doc-1")
+
+    assert fakes.statuses() == ["PROCESSING", "FAILED"]
+    assert "chunk_text" not in fakes.names()
 
 
 @pytest.mark.asyncio

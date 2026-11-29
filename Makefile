@@ -83,6 +83,7 @@ run-server: ## Run api server locally (Postgres/Redis/Ollama on localhost)
 		DATABASE_URL="postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@localhost:5432/$(POSTGRES_DB)?sslmode=disable" \
 		REDIS_URL="redis://localhost:6379" \
 		ORCHESTRATOR_URL="http://localhost:8000" \
+		UPLOAD_DIR="$(CURDIR)/data/uploads" \
 		API_PORT=8080 go run ./cmd/server
 		
 # ====== Orchestrator ======
@@ -95,6 +96,7 @@ run-worker: ## Run worker locally (Postgres/Redis/Ollama on localhost)
 		DATABASE_URL="postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@localhost:5432/$(POSTGRES_DB)?sslmode=disable" \
 		REDIS_URL="redis://localhost:6379" \
 		OLLAMA_URL="http://localhost:11434" \
+		UPLOAD_DIR="$(CURDIR)/data/uploads" \
 		../../.venv/bin/python -m app.worker
 
 # ====== Danger ======

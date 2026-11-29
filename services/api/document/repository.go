@@ -45,6 +45,51 @@ func (r *Repository) CreateDocumentWithJob(ctx context.Context, docId, jobId, co
 	return nil
 }
 
+func (r *Repository) CreateFileDocumentWithJob(
+	ctx context.Context,
+	docID, jobId, originalFilename, mimeType, storagePath string,
+) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	_, err = tx.Exec(ctx,
+		`INSERT INTO documents
+		 (id, source_type, original_filename, mime_type, storage_path)
+		 VALUES ($1, $2, $3, $4, $5)`,
+		docID, SourceTypeFile, originalFilename, mimeType, storagePath,
+	)
+	if err != nil {
+		return fmt.Errorf("insert doc: %w", err)
+	}
+
+	_, err = tx.Exec(ctx,
+		`INSERT INTO processing_jobs
+		 (id, document_id, job_type, status)
+		 VALUES ($1, $2, $3, 'PENDING')`,
+		jobId, docID, JobTypeIngestFile,
+	)
+	if err != nil {
+		return fmt.Errorf("insert job: %w", err)
+	}
+
+	if err = tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
+func (r *Repository) DeleteDocument(ctx context.Context, docID string) error {
+	if _, err := r.pool.Exec(ctx,
+		`DELETE FROM documents WHERE id = $1::uuid`, docID,
+	); err != nil {
+		return fmt.Errorf("delete document: %w", err)
+	}
+	return nil
+}
+
 func (r *Repository) GetDocument(ctx context.Context, docId string) (*Document, error) {
 	const query = `
 	SELECT id::text AS id, source_type, COALESCE(content, '') AS content, status, created_at, updated_at
