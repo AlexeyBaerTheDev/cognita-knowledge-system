@@ -1,39 +1,53 @@
 import asyncio
 import logging
 import os
+import httpx
+from redis.asyncio import Redis
 
 import asyncpg
 
 from app.config.config import get_embedding_model, get_upload_dir
 from app.db.db import (
+    claim_job,
     fetch_document,
     fetch_job,
     replace_chunks,
+    schedule_retry,
     set_document_content,
     set_document_status,
     set_job_done,
     set_job_failed,
     set_job_progress,
-    set_job_running,
 )
 from app.ollama.ollama import embed
 from app.pipeline.chunking import chunk_text
 from app.pipeline.extract import extract_text
+from app.queue.redis import clear_recovery_lock, schedule_delayed
+
 
 logger = logging.getLogger(__name__)
 
 JOB_TYPE_INGEST = "ingest"
 JOB_TYPE_INGEST_FILE = "ingest_file"
 
+RETRY_BASE_DELAY = 5
+RETRY_MAX_DELAY = 300
+
+
+def retry_delay(attempts: int) -> int:
+    return min(RETRY_BASE_DELAY * (3 ** min(attempts, 10)), RETRY_MAX_DELAY)
+
 
 async def process_job(
     pool: asyncpg.Pool,
     job_id: str,
     document_id: str,
+    rdb: Redis
 ) -> None:
     job = await fetch_job(pool, job_id)
     if job is None:
-        raise ValueError(f"job {job_id} not found")
+        logger.warning("job %s not found; dropping queue message", job_id)
+        return
 
     if job["status"] == "SUCCEEDED":
         logger.info("job %s is already SUCCEEDED, skipping", job_id)
@@ -41,13 +55,24 @@ async def process_job(
 
     job_document_id = job["document_id"]
     if job_document_id is not None and str(job_document_id) != document_id:
-        raise ValueError(
-            f"job {job_id} belongs to document {job_document_id}, "
-            f"not {document_id}"
+        logger.error(
+            "job %s belongs to document %s, not %s; dropping queue message",
+            job_id,
+            job_document_id,
+            document_id,
         )
+        return
+
+    if not await claim_job(pool, job_id):
+        logger.info("job %s is not claimable; skipping duplicate message", job_id)
+        return
 
     try:
-        await set_job_running(pool, job_id)
+        await clear_recovery_lock(rdb, job_id)
+    except Exception:
+        logger.exception("could not clear recovery lock for job %s", job_id)
+
+    try:
         await set_document_status(pool, document_id, "PROCESSING")
 
         document = await fetch_document(pool, document_id)
@@ -64,8 +89,38 @@ async def process_job(
         await ingest_text(pool, job_id, document_id, text)
 
     except Exception as err:
+        attempts = int(job["attempts"] or 0)
+        next_attempt = attempts + 1
+        max_attempts = int(job["max_attempts"] or 3)
+
+        if is_retriable_error(err) and next_attempt < max_attempts:
+            delay = retry_delay(attempts)
+
+            await schedule_retry(pool, job_id, document_id, delay, str(err))
+
+            try:
+                await schedule_delayed(
+                    rdb,
+                    {"jobId": job_id, "documentId": document_id},
+                    delay,
+                )
+            except Exception:
+                logger.exception(
+                    "could not schedule delayed retry for job %s; "
+                    "the recovery loop will enqueue it",
+                    job_id,
+                )
+
+            logger.warning(
+                "job %s failed with a retriable error; retry scheduled in %ds: %s",
+                job_id,
+                delay,
+                err,
+            )
+            return
+
+        logger.exception("job %s failed permanently", job_id)
         await mark_failed(pool, job_id, document_id, err)
-        raise
 
 
 async def get_document_text(
@@ -159,12 +214,42 @@ async def mark_failed(
     document_id: str,
     err: Exception,
 ) -> None:
+    failures = []
+
     try:
         await set_document_status(pool, document_id, "FAILED")
-    except Exception:
+    except Exception as status_err:
         logger.exception("could not mark document %s as FAILED", document_id)
+        failures.append(status_err)
 
     try:
         await set_job_failed(pool, job_id, err)
-    except Exception:
+    except Exception as job_err:
         logger.exception("could not mark job %s as FAILED", job_id)
+        failures.append(job_err)
+
+    if failures:
+        raise RuntimeError(
+            f"could not persist FAILED status for job {job_id}"
+        ) from failures[0]
+
+
+def is_retriable_error(err: Exception) -> bool:
+    if isinstance(err, (ValueError, FileNotFoundError)):
+        return False
+
+    if isinstance(err, (httpx.RequestError, asyncio.TimeoutError)):
+        return True
+
+    if isinstance(err, (
+        asyncpg.InterfaceError,
+        asyncpg.PostgresConnectionError,
+        asyncpg.TooManyConnectionsError,
+        asyncpg.CannotConnectNowError,
+    )):
+        return True
+
+    if isinstance(err, httpx.HTTPStatusError):
+        return err.response.status_code >= 500 or err.response.status_code == 429
+
+    return False

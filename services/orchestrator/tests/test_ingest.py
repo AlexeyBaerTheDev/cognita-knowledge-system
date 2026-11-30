@@ -1,3 +1,4 @@
+import httpx
 import pytest
 
 from app.pipeline import ingest
@@ -12,6 +13,9 @@ class Fakes:
             "document_id": "doc-1",
             "status": "PENDING",
             "job_type": "ingest",
+            "attempts": 0,
+            "max_attempts": 3,
+            "next_attempt_at": None,
         }
         self.document = {
             "source_type": "text",
@@ -29,6 +33,8 @@ class Fakes:
         self.extract_error = None
         self.extracted_text = "extracted text"
         self.saved_content = None
+        self.claim_result = True
+        self.delayed_error = None
 
     def record(self, *call):
         self.calls.append(call)
@@ -39,6 +45,9 @@ class Fakes:
     def statuses(self) -> list[str]:
         return [call[2] for call in self.calls if call[0] == "set_document_status"]
 
+    def call(self, name: str):
+        return next(call for call in self.calls if call[0] == name)
+
 
 @pytest.fixture
 def fakes(monkeypatch):
@@ -48,12 +57,16 @@ def fakes(monkeypatch):
         f.record("fetch_job", job_id)
         return f.job
 
+    async def claim_job(pool, job_id):
+        f.record("claim_job", job_id)
+        return f.claim_result
+
+    async def clear_recovery_lock(rdb, job_id):
+        f.record("clear_recovery_lock", job_id)
+
     async def fetch_document(pool, document_id):
         f.record("fetch_document", document_id)
         return f.document
-
-    async def set_job_running(pool, job_id):
-        f.record("set_job_running", job_id)
 
     async def set_document_status(pool, document_id, status):
         f.record("set_document_status", document_id, status)
@@ -67,6 +80,14 @@ def fakes(monkeypatch):
     async def set_job_failed(pool, job_id, err):
         f.record("set_job_failed", job_id)
         f.failed_err = err
+
+    async def schedule_retry(pool, job_id, document_id, delay, err_msg):
+        f.record("schedule_retry", job_id, document_id, delay, err_msg)
+
+    async def schedule_delayed(rdb, payload, delay):
+        f.record("schedule_delayed", payload, delay)
+        if f.delayed_error is not None:
+            raise f.delayed_error
 
     async def set_document_content(pool, document_id, content):
         f.record("set_document_content", document_id, content)
@@ -102,12 +123,15 @@ def fakes(monkeypatch):
         return f.embedding_model
 
     monkeypatch.setattr(ingest, "fetch_job", fetch_job)
+    monkeypatch.setattr(ingest, "claim_job", claim_job)
+    monkeypatch.setattr(ingest, "clear_recovery_lock", clear_recovery_lock)
     monkeypatch.setattr(ingest, "fetch_document", fetch_document)
-    monkeypatch.setattr(ingest, "set_job_running", set_job_running)
     monkeypatch.setattr(ingest, "set_document_status", set_document_status)
     monkeypatch.setattr(ingest, "set_job_progress", set_job_progress)
     monkeypatch.setattr(ingest, "set_job_done", set_job_done)
     monkeypatch.setattr(ingest, "set_job_failed", set_job_failed)
+    monkeypatch.setattr(ingest, "schedule_retry", schedule_retry)
+    monkeypatch.setattr(ingest, "schedule_delayed", schedule_delayed)
     monkeypatch.setattr(ingest, "set_document_content", set_document_content)
     monkeypatch.setattr(ingest, "extract_text", extract_text)
     monkeypatch.setattr(ingest, "get_upload_dir", get_upload_dir)
@@ -121,11 +145,12 @@ def fakes(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_process_job_happy_path(fakes):
-    await ingest.process_job(object(), "job-1", "doc-1")
+    await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert fakes.names() == [
         "fetch_job",
-        "set_job_running",
+        "claim_job",
+        "clear_recovery_lock",
         "set_document_status",
         "fetch_document",
         "chunk_text",
@@ -161,11 +186,12 @@ async def test_ingest_file_extracts_text_and_saves_content(fakes):
     fakes.chunks = [Chunk(index=0, text="text from file", start=0, end=14)]
     fakes.vectors = [[0.1] * 768]
 
-    await ingest.process_job(object(), "job-1", "doc-1")
+    await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert fakes.names() == [
         "fetch_job",
-        "set_job_running",
+        "claim_job",
+        "clear_recovery_lock",
         "set_document_status",
         "fetch_document",
         "set_job_progress",
@@ -201,7 +227,7 @@ async def test_ingest_file_reuses_existing_content(fakes):
     fakes.document["content"] = "already extracted"
     fakes.document["storage_path"] = "doc-1.pdf"
 
-    await ingest.process_job(object(), "job-1", "doc-1")
+    await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert "extract_text" not in fakes.names()
     assert "set_document_content" not in fakes.names()
@@ -217,8 +243,7 @@ async def test_ingest_file_extract_error_marks_failed(fakes):
     fakes.document["storage_path"] = "doc-1.pdf"
     fakes.extract_error = RuntimeError("bad pdf")
 
-    with pytest.raises(RuntimeError, match="bad pdf"):
-        await ingest.process_job(object(), "job-1", "doc-1")
+    await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert fakes.statuses() == ["PROCESSING", "FAILED"]
     assert "set_document_content" not in fakes.names()
@@ -232,8 +257,7 @@ async def test_ingest_file_without_storage_path_marks_failed(fakes):
     fakes.document["content"] = None
     fakes.document["storage_path"] = None
 
-    with pytest.raises(ValueError, match="storage_path"):
-        await ingest.process_job(object(), "job-1", "doc-1")
+    await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert fakes.statuses() == ["PROCESSING", "FAILED"]
     assert "extract_text" not in fakes.names()
@@ -243,19 +267,17 @@ async def test_ingest_file_without_storage_path_marks_failed(fakes):
 async def test_unknown_job_type_marks_failed(fakes):
     fakes.job["job_type"] = "unknown"
 
-    with pytest.raises(ValueError, match="unsupported job type"):
-        await ingest.process_job(object(), "job-1", "doc-1")
+    await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert fakes.statuses() == ["PROCESSING", "FAILED"]
     assert "chunk_text" not in fakes.names()
 
 
 @pytest.mark.asyncio
-async def test_missing_job_raises_and_does_nothing(fakes):
+async def test_missing_job_is_skipped(fakes):
     fakes.job = None
 
-    with pytest.raises(ValueError, match="not found"):
-        await ingest.process_job(object(), "job-1", "doc-1")
+    await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert fakes.names() == ["fetch_job"]
 
@@ -264,27 +286,34 @@ async def test_missing_job_raises_and_does_nothing(fakes):
 async def test_succeeded_job_is_skipped(fakes):
     fakes.job["status"] = "SUCCEEDED"
 
-    await ingest.process_job(object(), "job-1", "doc-1")
+    await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert fakes.names() == ["fetch_job"]
 
 
 @pytest.mark.asyncio
-async def test_job_document_mismatch_raises(fakes):
+async def test_job_document_mismatch_is_skipped(fakes):
     fakes.job["document_id"] = "another-doc"
 
-    with pytest.raises(ValueError, match="belongs to document"):
-        await ingest.process_job(object(), "job-1", "doc-1")
+    await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert fakes.names() == ["fetch_job"]
+
+
+@pytest.mark.asyncio
+async def test_unclaimable_job_is_skipped(fakes):
+    fakes.claim_result = False
+
+    await ingest.process_job(object(), "job-1", "doc-1", object())
+
+    assert fakes.names() == ["fetch_job", "claim_job"]
 
 
 @pytest.mark.asyncio
 async def test_missing_document_marks_failed(fakes):
     fakes.document = None
 
-    with pytest.raises(ValueError, match="not found"):
-        await ingest.process_job(object(), "job-1", "doc-1")
+    await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert fakes.statuses() == ["PROCESSING", "FAILED"]
     assert fakes.failed_err is not None
@@ -296,8 +325,7 @@ async def test_missing_document_marks_failed(fakes):
 async def test_empty_content_marks_failed(fakes, content):
     fakes.document["content"] = content
 
-    with pytest.raises(ValueError, match="no content"):
-        await ingest.process_job(object(), "job-1", "doc-1")
+    await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert fakes.statuses() == ["PROCESSING", "FAILED"]
     assert "embed" not in fakes.names()
@@ -308,8 +336,7 @@ async def test_empty_content_marks_failed(fakes, content):
 async def test_no_chunks_marks_failed(fakes):
     fakes.chunks = []
 
-    with pytest.raises(ValueError, match="no chunks"):
-        await ingest.process_job(object(), "job-1", "doc-1")
+    await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert fakes.statuses() == ["PROCESSING", "FAILED"]
     assert "embed" not in fakes.names()
@@ -319,8 +346,7 @@ async def test_no_chunks_marks_failed(fakes):
 async def test_embedding_failure_keeps_old_chunks(fakes):
     fakes.embed_error = RuntimeError("ollama is down")
 
-    with pytest.raises(RuntimeError, match="ollama is down"):
-        await ingest.process_job(object(), "job-1", "doc-1")
+    await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert fakes.statuses() == ["PROCESSING", "FAILED"]
     assert "replace_chunks" not in fakes.names()
@@ -331,8 +357,7 @@ async def test_embedding_failure_keeps_old_chunks(fakes):
 async def test_embedding_count_mismatch_marks_failed(fakes):
     fakes.vectors = []
 
-    with pytest.raises(ValueError, match="mismatch"):
-        await ingest.process_job(object(), "job-1", "doc-1")
+    await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert fakes.statuses() == ["PROCESSING", "FAILED"]
     assert "replace_chunks" not in fakes.names()
@@ -342,22 +367,104 @@ async def test_embedding_count_mismatch_marks_failed(fakes):
 async def test_replace_chunks_failure_marks_failed(fakes):
     fakes.replace_error = RuntimeError("db is down")
 
-    with pytest.raises(RuntimeError, match="db is down"):
-        await ingest.process_job(object(), "job-1", "doc-1")
+    await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert fakes.statuses() == ["PROCESSING", "FAILED"]
     assert "set_job_done" not in fakes.names()
 
 
 @pytest.mark.asyncio
-async def test_failed_status_update_does_not_hide_original_error(fakes, monkeypatch):
+async def test_failed_status_update_raises_for_queue_recovery(fakes, monkeypatch):
     async def broken_set_job_failed(pool, job_id, err):
         raise RuntimeError("cannot update job")
 
     monkeypatch.setattr(ingest, "set_job_failed", broken_set_job_failed)
     fakes.document = None
 
-    with pytest.raises(ValueError, match="not found"):
-        await ingest.process_job(object(), "job-1", "doc-1")
+    with pytest.raises(RuntimeError, match="could not persist FAILED"):
+        await ingest.process_job(object(), "job-1", "doc-1", object())
 
     assert fakes.statuses() == ["PROCESSING", "FAILED"]
+
+
+@pytest.mark.asyncio
+async def test_retriable_error_schedules_delayed_retry(fakes):
+    fakes.embed_error = httpx.ConnectError("ollama is down")
+
+    await ingest.process_job(object(), "job-1", "doc-1", object())
+
+    retry = fakes.call("schedule_retry")
+    assert retry[1:4] == ("job-1", "doc-1", 5)
+    assert "ollama is down" in retry[4]
+
+    delayed = fakes.call("schedule_delayed")
+    assert delayed[1] == {"jobId": "job-1", "documentId": "doc-1"}
+    assert delayed[2] == 5
+
+    assert "set_job_failed" not in fakes.names()
+    assert fakes.statuses() == ["PROCESSING"]
+
+
+@pytest.mark.asyncio
+async def test_delayed_queue_failure_leaves_retry_for_recovery(fakes):
+    fakes.embed_error = httpx.ConnectError("ollama is down")
+    fakes.delayed_error = RuntimeError("redis is down")
+
+    await ingest.process_job(object(), "job-1", "doc-1", object())
+
+    assert "schedule_retry" in fakes.names()
+    assert "schedule_delayed" in fakes.names()
+    assert "set_job_failed" not in fakes.names()
+    assert fakes.statuses() == ["PROCESSING"]
+
+
+@pytest.mark.asyncio
+async def test_retriable_error_after_max_attempts_marks_failed(fakes):
+    fakes.job["attempts"] = 2
+    fakes.embed_error = httpx.ConnectError("ollama is down")
+
+    await ingest.process_job(object(), "job-1", "doc-1", object())
+
+    assert "schedule_retry" not in fakes.names()
+    assert "schedule_delayed" not in fakes.names()
+    assert fakes.statuses() == ["PROCESSING", "FAILED"]
+    assert fakes.failed_err is not None
+
+
+@pytest.mark.asyncio
+async def test_fatal_error_marks_failed_without_retry(fakes):
+    fakes.embed_error = ValueError("bad input")
+
+    await ingest.process_job(object(), "job-1", "doc-1", object())
+
+    assert "schedule_retry" not in fakes.names()
+    assert "schedule_delayed" not in fakes.names()
+    assert fakes.statuses() == ["PROCESSING", "FAILED"]
+
+
+@pytest.mark.parametrize(
+    "status_code,expected",
+    [
+        (429, True),
+        (500, True),
+        (503, True),
+        (400, False),
+        (404, False),
+    ],
+)
+def test_http_status_error_retry_classification(status_code, expected):
+    request = httpx.Request("POST", "http://ollama/api/embed")
+    response = httpx.Response(status_code, request=request)
+    err = httpx.HTTPStatusError(
+        "ollama error",
+        request=request,
+        response=response,
+    )
+
+    assert ingest.is_retriable_error(err) is expected
+
+
+def test_network_and_timeout_errors_are_retriable():
+    assert ingest.is_retriable_error(httpx.ConnectError("no route"))
+    assert ingest.is_retriable_error(httpx.ReadTimeout("slow"))
+    assert ingest.is_retriable_error(TimeoutError())

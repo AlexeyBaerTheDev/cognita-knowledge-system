@@ -2,7 +2,7 @@
 
 A local knowledge system: it accepts text and PDF/TXT files, extracts text, splits it into chunks asynchronously, computes embeddings, stores everything in PostgreSQL with pgvector, and answers questions using the retrieved context.
 
-> Current status: **MVP ingestion + semantic search + RAG**. Text upload, PDF/TXT file upload with text extraction, vector index construction, search, and RAG answers with sources are implemented. OCR and URL import are not supported yet.
+> Current status: **MVP ingestion + semantic search + RAG + reliable job processing**. Text upload, PDF/TXT file upload with text extraction, vector index construction, search, RAG answers with sources, retries, delayed retries, crash recovery, and a durable Redis queue are implemented. OCR and URL import are not supported yet.
 
 ---
 
@@ -36,17 +36,22 @@ A local knowledge system: it accepts text and PDF/TXT files, extracts text, spli
 - extract text from PDFs with `pypdf` and from UTF-8 TXT files in the worker;
 - create a document and a processing job;
 - process the job asynchronously in a separate worker;
+- retry transient failures with exponential backoff;
+- keep retries in a Redis delayed set instead of blocking the worker;
+- recover jobs left `PENDING` when Redis scheduling failed;
+- recover jobs stuck in `RUNNING` after a crash;
+- acknowledge queue messages only after they are handled;
 - split text into overlapping chunks;
 - compute embeddings through Ollama (`embeddinggemma`, 768 dimensions);
 - store chunks and vectors in PostgreSQL + pgvector;
 - track status and progress for text and file ingestion;
-- handle failures correctly: the document and the job both become `FAILED`;
+- handle permanent failures: the document and the job both become `FAILED`;
 - search processed documents by meaning and return the best-matching chunks;
 - answer questions with Ollama (`qwen3:8b`) using the retrieved chunks as context;
 - return numbered sources alongside the answer;
 - return an honest “no data” answer when nothing relevant is found.
 
-Not available yet: OCR for scanned PDFs, URL import, retries, authentication, and streaming responses.
+Not available yet: OCR for scanned PDFs, URL import, authentication, and streaming responses.
 
 ---
 
@@ -59,11 +64,14 @@ Not available yet: OCR for scanned PDFs, URL import, retries, authentication, an
                                 │ INSERT documents / processing_jobs
                                 │ LPUSH jobs
                                 ▼
-                       ┌─────────────────┐
-                       │ Redis  "jobs"   │
-                       └────────┬────────┘
-                                │ BRPOP
-                                ▼
+                  ┌─────────────────────────────┐
+                  │ Redis                       │
+                  │  jobs                       │
+                  │  jobs:processing            │
+                  │  jobs:delayed (sorted set)  │
+                  └──────────────┬──────────────┘
+                                 │ BLMOVE → processing
+                                 ▼
                        ┌─────────────────┐
                        │ Worker          │
                        │ python -m       │
@@ -80,6 +88,13 @@ Not available yet: OCR for scanned PDFs, URL import, retries, authentication, an
 │ uvicorn app.main │  /search, /ask
 └──────────────────┘
 ```
+
+The worker has four background responsibilities besides consuming the queue:
+
+- promote due entries from `jobs:delayed` into `jobs`;
+- re-enqueue due `PENDING` jobs from PostgreSQL if Redis scheduling was lost;
+- reap jobs stuck in `RUNNING` and retry or fail them;
+- return messages with expired `jobs:processing` leases to the queue.
 
 Search path: `Client → Go API → Orchestrator → Ollama + PostgreSQL → Go API → Client`.
 
@@ -98,7 +113,7 @@ Core principle: **the Go API does not parse documents or compute embeddings**. I
 | API | Go 1.26, `net/http`, `pgx/v5`, `go-redis/v9` |
 | Orchestrator | Python 3.11+, FastAPI, asyncpg, redis-py |
 | PDF extraction | `pypdf` |
-| Queue | Redis 7 (`LPUSH` + `BRPOP`) |
+| Queue | Redis 7 (`LPUSH` + `BLMOVE` + `jobs:processing` + `jobs:delayed`) |
 | Database | PostgreSQL 16 + pgvector (`vector(768)`, HNSW) |
 | Embeddings | Ollama, `embeddinggemma` |
 | LLM | Ollama, `qwen3:8b` |
@@ -285,6 +300,10 @@ Response `200`:
 | `ORCHESTRATOR_URL` | Go API → orchestrator | `http://orchestrator:8000` |
 | `WORKER_PORT` | reserved | `8000` |
 | `UPLOAD_DIR` | shared directory for uploaded files; must be the same volume in `api` and `worker` | `/data/uploads` |
+| `JOB_STUCK_TIMEOUT_SECONDS` | how long a job may stay `RUNNING` before the reaper recovers it | `1800` |
+| `PROCESSING_TIMEOUT_SECONDS` | how long a queue message may sit in `jobs:processing` before it is requeued | `1800` |
+| `JOB_REAPER_INTERVAL_SECONDS` | how often the worker checks for stuck jobs | `30` |
+| `JOB_RECOVERY_INTERVAL_SECONDS` | how often the worker checks PostgreSQL for due `PENDING` jobs | `5` |
 
 The 20 MiB upload limit is a code constant in `services/api/document/documents.go`, not an environment variable.
 
@@ -517,31 +536,51 @@ The Go ask client uses a `150s` timeout, and the Go HTTP server has a `180s` wri
    - inserts a document with `source_type = 'file'`, `original_filename`, `mime_type`, `storage_path`, and empty `content`;
    - inserts a `PENDING` job with `job_type = 'ingest_file'`.
 4. The API runs `LPUSH jobs` with `{jobId, documentId}` and returns `202`.
-5. The worker runs `BRPOP jobs` (FIFO) and calls `process_job`.
+5. The worker runs `BLMOVE jobs jobs:processing RIGHT LEFT` (FIFO) and calls `process_job`.
 6. `process_job`:
    1. checks whether the job has already succeeded;
-   2. sets the job to `RUNNING` and the document to `PROCESSING`;
-   3. resolves the text:
+   2. claims the job atomically (`PENDING → RUNNING`); duplicate queue messages cannot run the same job twice;
+   3. sets the document to `PROCESSING`;
+   4. resolves the text:
       - `ingest` → reads `documents.content`;
       - `ingest_file` → uses `documents.content` if it is already set; otherwise resolves `storage_path` under `UPLOAD_DIR`, extracts PDF text with `pypdf` or UTF-8 TXT text, and stores the result in `documents.content`;
-   4. rejects empty text;
-   5. splits the text into chunks (1000 characters, 150 overlap);
-   6. computes embeddings in batches of 32;
-   7. atomically replaces the chunks (`DELETE` + `INSERT` in one transaction);
-   8. sets the document to `READY` and the job to `SUCCEEDED`.
-7. On any error, both the document and the job become `FAILED`, and `error_message` records the reason. A scanned PDF fails with `PDF contains no extractable text; OCR is not supported yet`.
+   5. rejects empty text;
+   6. splits the text into chunks (1000 characters, 150 overlap);
+   7. computes embeddings in batches of 32;
+   8. atomically replaces the chunks (`DELETE` + `INSERT` in one transaction);
+   9. sets the document to `READY` and the job to `SUCCEEDED`.
+7. On a permanent failure, both the document and the job become `FAILED`, and `error_message` records the reason. A scanned PDF fails with `PDF contains no extractable text; OCR is not supported yet`. Retriable failures are handled by the retry mechanism described below.
+8. After the message is handled, the worker removes it from `jobs:processing` with `LREM`. If the worker crashes before that, the message is recovered from the processing list.
 
 File jobs report `current_step = 'extract'` at 10%, then `chunk`, `embed`, and `store` at 30%, 70%, and 90%.
+
+### Retries and recovery
+
+Transient failures (Ollama connection errors, HTTP `429`/`5xx`, database connection errors, timeouts) are retried. Permanent failures (`ValueError`, `FileNotFoundError`, bad input) fail immediately.
+
+1. On a retriable failure, `process_job` increments `processing_jobs.attempts`, sets `status = 'PENDING'`, and writes `next_attempt_at = now() + delay`.
+2. The delay is exponential: `5s`, `15s`, `45s`, ... capped at `300s`.
+3. The job JSON is added to the Redis sorted set `jobs:delayed` with the due timestamp as the score.
+4. The worker's `retry_loop` promotes due entries into `jobs`.
+5. If the Redis write failed, the recovery loop periodically queries PostgreSQL for due `PENDING` jobs and enqueues them. A short Redis lock prevents repeated enqueueing of the same job.
+6. If the worker crashes while a job is `RUNNING`, the reaper treats it as an interrupted attempt. If attempts remain, the job is returned to `PENDING` with a delay; otherwise it becomes `FAILED`.
+7. Queue messages that stay in `jobs:processing` longer than `PROCESSING_TIMEOUT_SECONDS` are returned to `jobs`. Atomic job claiming makes duplicate messages harmless.
+
+The final failure increments `attempts` as well, so `attempts` always means the total number of attempts made.
 
 ### Statuses
 
 ```
 documents:        PENDING → PROCESSING → READY
-                              └────────► FAILED
+                     ▲          │
+                     └──────────┴────────► FAILED
 
 processing_jobs:  PENDING → RUNNING → SUCCEEDED
-                              └──────► FAILED
+                     ▲          │
+                     └── retry ─┴────────► FAILED
 ```
+
+A job can return from `RUNNING` to `PENDING` when a retry is scheduled or when the stuck-job reaper recovers it.
 
 ### Guarantees
 
@@ -551,6 +590,10 @@ processing_jobs:  PENDING → RUNNING → SUCCEEDED
 - Uploaded files are written to a temporary file and atomically renamed, so the worker never sees a partially written file.
 - If the database insert fails, the saved file is removed. If the Redis push fails, both the saved file and the document are removed.
 - PDF validation in the Go API checks only the magic bytes. Full parsing and text extraction happen in the worker with `pypdf`.
+- Queue messages are acknowledged only after they are handled. A worker crash does not lose a message.
+- The database is the source of truth for retries: losing `jobs:delayed` does not lose a retry.
+- Duplicate queue messages are safe because `claim_job` is an atomic conditional `UPDATE`.
+- Redis runs with AOF enabled in Docker Compose, so the queue and delayed set survive a Redis restart more reliably.
 
 ---
 
@@ -613,7 +656,7 @@ Timeouts:
 | `documents` | document: `source_type`, `content`, `original_filename`, `mime_type`, `storage_path`, status, timestamps |
 | `document_metadata` | author, date, URL, page count |
 | `document_chunks` | chunks: `content`, `start_offset`, `end_offset`, `embedding vector(768)` |
-| `processing_jobs` | jobs: `job_type` (`ingest` or `ingest_file`), `status`, `current_step`, `progress`, `attempts` |
+| `processing_jobs` | jobs: `job_type` (`ingest` or `ingest_file`), `status`, `current_step`, `progress`, `attempts`, `max_attempts`, `next_attempt_at` |
 | `generated_results` | generation results (future) |
 
 `source_type` is `text` or `file`. For file documents, `storage_path` is relative to `UPLOAD_DIR`; `content` is filled after extraction. `document_metadata.file_size` and `page_count` are not populated yet.
@@ -622,7 +665,9 @@ Indexes:
 
 - `idx_chunks_embedding` — HNSW, `vector_cosine_ops`;
 - `uq_chunks_doc_index` — uniqueness of `(document_id, chunk_index)`;
-- indexes on statuses and `document_id`.
+- indexes on statuses and `document_id`;
+- `idx_jobs_retry_due` — partial index on `next_attempt_at` for due `PENDING` jobs (recovery loop);
+- `idx_jobs_stuck` — partial index on `started_at` for `RUNNING` jobs (stuck-job reaper).
 
 ---
 
@@ -644,7 +689,8 @@ cognita/
 │   │   ├── queue/redis.go
 │   │   └── migrations/
 │   │       ├── 001_init.sql
-│   │       └── 002_add_content.sql
+│   │       ├── 002_add_content.sql
+│   │       └── 003_add_job_reliability_indexes.sql
 │   └── orchestrator/               # Python
 │       ├── app/
 │       │   ├── config/config.py
@@ -735,10 +781,11 @@ Current suite covers ingestion of text and files, search, and RAG.
 |---|---|
 | `test_chunking.py` | splitting, overlap, offsets, invalid parameters |
 | `test_ollama.py` | batching, response errors, chat errors, live Ollama check |
-| `test_queue.py` | serialization, FIFO, length, ping, close |
-| `test_ingest.py` | text and file ingestion, extraction, step order, all error paths, idempotency |
+| `test_queue.py` | serialization, FIFO, reliable pop, ack, processing-list recovery, delayed promotion, recovery lock |
+| `test_ingest.py` | text and file ingestion, extraction, step order, error paths, idempotency, retry scheduling, delayed-queue failure handling |
+| `test_db_reliability.py` | `claim_job` SQL, `schedule_retry`, due-job query, stuck-job reaper outcomes, `attempts` semantics |
 | `test_extract.py` | PDF/TXT extraction, empty PDF, unsupported extension |
-| `test_worker.py` | payload parsing, broken JSON, job failure |
+| `test_worker.py` | payload parsing, broken JSON drop, job failure, recovery loop, reaper scheduling |
 | `test_search.py` | search SQL arguments, `/search` validation and response mapping |
 | `test_rag.py` | prompt construction, source numbering, no-data path, relevance threshold, validation |
 | `test_ask.py` | `/ask` validation, response mapping, no-data response |
@@ -749,7 +796,12 @@ Integration tests are marked with `@pytest.mark.integration` and require running
 pytest -m "not integration"
 ```
 
-Queue tests use a separate `jobs:test` key so they do not compete with a live worker.
+Queue tests use separate `jobs:test` keys so they do not compete with a live worker. They can run against the Redis container started by `make up`:
+
+```bash
+cd services/orchestrator
+../../.venv/bin/python -m pytest -m integration tests/test_queue.py
+```
 
 Go tests:
 
@@ -785,8 +837,8 @@ The `search` and `ask` packages test the orchestrator clients and HTTP handlers 
 - Each question is independent — there is no conversation memory.
 - Generated answers are not persisted yet.
 - `sources` are retrieved chunks, not guaranteed citations; the model is instructed to cite them, but this is not enforced.
-- The queue is **at-most-once**: `BRPOP` removes a job before processing. If the worker crashes, the job is lost.
-- The `attempts`, `max_attempts`, and `next_attempt_at` fields exist in the schema, but retries are not implemented.
+- The queue is **at-least-once** after Phase F: messages are only removed from `jobs:processing` after handling, and the database prevents duplicate processing.
+- `jobs:delayed` and `jobs:processing` live in Redis; if Redis loses data despite AOF, the recovery loop still restores jobs from PostgreSQL.
 - The worker processes one job at a time.
 - No authentication or access control.
 - Migrations are not applied automatically on startup.
@@ -826,7 +878,7 @@ The `search` and `ask` packages test the orchestrator clients and HTTP handlers 
 
 On the current dataset, relevant questions score roughly `0.48–0.76`, while unrelated questions score roughly `0.01–0.25`. The threshold must be recalibrated if the embedding model changes.
 
-### Phase E — files 🟡
+### Phase E — files ✅
 
 - [x] upload `.pdf` and `.txt` files up to 20 MiB;
 - [x] store files in shared `UPLOAD_DIR`, save `storage_path` and file metadata;
@@ -837,11 +889,17 @@ On the current dataset, relevant questions score roughly `0.48–0.76`, while un
 - [ ] URL import;
 - [ ] file cleanup / retention policy.
 
-### Phase F — reliability
+### Phase F — reliability ✅
 
-- [ ] `BRPOPLPUSH` + `jobs:processing` + acknowledgement;
-- [ ] retries with `attempts` and `next_attempt_at`;
-- [ ] per-document locking;
+- [x] durable queue: `BLMOVE` + `jobs:processing` + explicit acknowledgement;
+- [x] atomic job claiming so duplicate messages cannot run a job twice;
+- [x] delayed retries with `attempts` and `next_attempt_at` (exponential backoff in `jobs:delayed`);
+- [x] recovery of due `PENDING` jobs when Redis scheduling was lost;
+- [x] stuck-job reaper for `RUNNING` jobs (`JOB_STUCK_TIMEOUT_SECONDS`, `FOR UPDATE SKIP LOCKED`);
+- [x] recovery of messages with expired `jobs:processing` leases;
+- [x] AOF persistence for the Redis queue in Docker Compose;
+- [x] partial indexes `idx_jobs_retry_due` and `idx_jobs_stuck` for the recovery queries;
+- [ ] per-document locking (a document with two concurrent jobs is not protected);
 - [ ] metrics and structured logging;
 - [ ] worker health check.
 
@@ -867,7 +925,7 @@ docker compose up -d
 
 ### Worker logs `TimeoutError ... cache:6379`
 
-This was a collision between the client-side socket timeout and `BRPOP`. The client is created with `socket_timeout=None`, so the server controls blocking. If the error persists, make sure the container is built from the current code:
+This was a collision between the client-side socket timeout and `BLMOVE`. The client is created with `socket_timeout=None`, so the server controls blocking. If the error persists, make sure the container is built from the current code:
 
 ```bash
 docker compose up -d --build worker
@@ -984,17 +1042,59 @@ pip install -e ".[dev]"
 
 ### A document is stuck in `PROCESSING`
 
-The worker most likely crashed after `BRPOP`. Check:
+The worker most likely crashed while the job was `RUNNING`. Since Phase F the reaper recovers such jobs after `JOB_STUCK_TIMEOUT_SECONDS` (default 30 minutes): the job is retried with a delay or marked `FAILED` when attempts are exhausted.
+
+To inspect and fix immediately:
 
 ```bash
 make logs-worker
 ```
 
 ```sql
-SELECT * FROM processing_jobs WHERE status = 'RUNNING';
+SELECT id, status, attempts, started_at, error_message
+FROM processing_jobs
+WHERE status IN ('RUNNING', 'PENDING')
+ORDER BY created_at DESC;
 ```
 
-Reprocess it manually or wait for the reliable queue implementation (Phase F).
+The worker also logs `reaped stuck job ...` when it recovers a job.
+
+### A job stays `PENDING` and is never processed
+
+Check that the worker is running and that Redis is reachable:
+
+```bash
+docker compose ps
+docker compose logs worker
+```
+
+Then check whether the job is due:
+
+```sql
+SELECT id, status, attempts, max_attempts, next_attempt_at
+FROM processing_jobs
+WHERE status = 'PENDING';
+```
+
+- `next_attempt_at` in the future — the retry has not matured yet; the `retry_loop` promotes it when due;
+- `next_attempt_at` in the past for a long time — the worker is down or cannot reach Redis; the recovery loop will enqueue it every `JOB_RECOVERY_INTERVAL_SECONDS` once it can;
+- a brand new job (`next_attempt_at IS NULL`) older than one minute — the API's initial push was lost; the recovery loop enqueues it after a 60-second grace period.
+
+### Check the Redis queue state
+
+```bash
+docker compose exec cache redis-cli llen jobs
+docker compose exec cache redis-cli llen jobs:processing
+docker compose exec cache redis-cli zrange jobs:delayed 0 -1 withscores
+```
+
+- `jobs` — messages waiting to be picked up;
+- `jobs:processing` — messages being handled right now; on a healthy idle worker this is empty;
+- `jobs:delayed` — scheduled retries with their due timestamps as scores.
+
+### Retries exhaust and the job is `FAILED`
+
+This is expected after `max_attempts` (default 3) failed attempts. The full error is in `processing_jobs.error_message` and `attempts` shows how many attempts were made. Re-upload the document or create a new one to retry manually.
 
 ---
 
